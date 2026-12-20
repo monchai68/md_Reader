@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tkinter as tk
@@ -34,6 +35,7 @@ from md_render import (
 )
 
 APP_NAME = "Markdown Reader"
+IS_MAC = sys.platform == "darwin"
 OPENABLE = (".md", ".markdown", ".mdown", ".mkd", ".txt")
 FONT_PT_DEFAULT, FONT_PT_MIN, FONT_PT_MAX = 14, 8, 40  # reading font size, 1 pt per zoom step
 BODY_FAMILIES = ("Sarabun", "TH Sarabun New", "Leelawadee UI", "Segoe UI", "Tahoma")
@@ -50,6 +52,7 @@ GLYPHS = {
 }
 SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX = 250, 150, 600
 MAX_RECENT = 10
+MAX_PIN_ROWS = 8  # more pinned folders than this scroll inside their list
 ENCODING_NAMES = {
     "utf-8": "UTF-8",
     "utf-8-sig": "UTF-8 BOM",
@@ -140,12 +143,21 @@ THEMES: dict[str, dict[str, str]] = {
 
 def _settings_path() -> Path:
     base = os.environ.get("APPDATA")
-    return (Path(base) if base else Path.home()) / "MarkdownReader" / "settings.json"
+    if base:
+        folder = Path(base)
+    elif IS_MAC:
+        folder = Path.home() / "Library" / "Application Support"
+    else:
+        folder = Path.home()
+    return folder / "MarkdownReader" / "settings.json"
 
 
 def load_settings() -> dict:
+    path = _settings_path()
+    if IS_MAC and not path.exists():  # settings written before the app had macOS support
+        path = Path.home() / "MarkdownReader" / "settings.json"
     try:
-        data = json.loads(_settings_path().read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -158,6 +170,44 @@ def save_settings(data: dict) -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
+
+
+def shortcut_text(text: str) -> str:
+    """Name shortcuts the way this platform does (Cmd instead of Ctrl on a Mac)."""
+    return text.replace("Ctrl", "Cmd") if IS_MAC else text
+
+
+def open_external(path: Path) -> None:
+    """Open a file or folder with the system's default app."""
+    if IS_MAC:
+        subprocess.Popen(["open", str(path)])
+    else:
+        os.startfile(path)  # type: ignore[attr-defined]
+
+
+def link_path(target: str) -> Path:
+    """Local path of a Markdown link target (plain path or file:/// URL)."""
+    if target.lower().startswith("file:///"):
+        target = target[7:] if IS_MAC else target[8:]  # POSIX paths keep the leading slash
+    return Path(unquote(target))
+
+
+def association_help() -> str:
+    """The step the user has to do by hand to open .md files with this app."""
+    if not IS_MAC:
+        return (
+            "คลิกขวาที่ไฟล์ .md > Open with > Choose another app\n"
+            "> เลือก Markdown Reader แล้วกด Always"
+        )
+    steps = (
+        "ทำครั้งเดียวใน Finder:\n"
+        "1. คลิกไฟล์ .md หนึ่งไฟล์ แล้วกด Cmd+I\n"
+        "2. ที่หัวข้อ “เปิดด้วย” (Open with) เลือก MarkdownReader\n"
+        "3. กด “เปลี่ยนทั้งหมด…” (Change All…)"
+    )
+    if not getattr(sys, "frozen", False):
+        steps = "ต้องใช้แอปแบบ .app ก่อน (สร้างด้วย python3 build_mac.py แล้วย้ายไปไว้ใน Applications)\n\n" + steps
+    return steps
 
 
 def decode_bytes(raw: bytes) -> tuple[str, str]:
@@ -191,7 +241,7 @@ class Tooltip:
         self.widget = widget
         self.side = side
         self.app = app
-        self.text = text
+        self.text = shortcut_text(text)
         self.tip: tk.Toplevel | None = None
         self.job: str | None = None
         widget.bind("<Enter>", self._schedule, add="+")
@@ -352,6 +402,20 @@ def make_icon(color: str, fg: str = "#ffffff", size: int = 32) -> tk.PhotoImage:
     return image
 
 
+def load_icons() -> list[tk.PhotoImage]:
+    """The images in assets/app.ico (all PNG), largest first; empty if the file is missing."""
+    base = Path(__file__).resolve().parent
+    try:
+        ico = (base / "assets" / "app.ico").read_bytes()
+        images = []
+        for n in range(struct.unpack_from("<H", ico, 4)[0]):
+            size, offset = struct.unpack_from("<II", ico, 6 + 16 * n + 8)
+            images.append(tk.PhotoImage(data=ico[offset : offset + size]))
+    except (OSError, struct.error, tk.TclError):
+        return []
+    return images[::-1]
+
+
 # --------------------------------------------------------------------------- app
 
 
@@ -363,7 +427,7 @@ class MarkdownReader:
         self.theme = THEMES[self.theme_name]
 
         body = pick_family(root, BODY_FAMILIES)
-        mono = pick_family(root, ("Cascadia Mono", "Consolas", "Courier New"))
+        mono = pick_family(root, ("Cascadia Mono", "Consolas", "Menlo", "Courier New"))
         self.fonts = FontBook(root, body, mono)
         pt = self.settings.get("font_pt", FONT_PT_DEFAULT)
         self.font_pt = pt if isinstance(pt, int) and FONT_PT_MIN <= pt <= FONT_PT_MAX else FONT_PT_DEFAULT
@@ -402,6 +466,9 @@ class MarkdownReader:
         self._explorer_paths: dict[str, Path] = {}  # tree item id -> path
         self._explorer_items: dict[str, str] = {}  # normcased path -> tree item id
         self._explorer_syncing = False
+        pinned = self.settings.get("pinned_folders")
+        self.pinned: list[str] = [p for p in pinned if isinstance(p, str)] if isinstance(pinned, list) else []
+        self._pin_paths: dict[str, Path] = {}  # pinned list item id -> path
 
         self.buttons: list[FlatButton] = []
         self._painted: list[tuple[tk.Widget, dict[str, str]]] = []
@@ -412,7 +479,11 @@ class MarkdownReader:
         self._match_index = -1
         self._last_text: tk.Text | None = None
         self._checking_disk = False
-        self._icon: tk.PhotoImage | None = None
+        # The .app has its own icon; setting one here would replace it in the Dock.
+        if not (IS_MAC and getattr(sys, "frozen", False)):
+            # The .exe does not contain the .ico file, so it draws its window icon.
+            self._icons = load_icons() or [make_icon(THEMES["light"]["accent"])]
+            root.iconphoto(True, *self._icons)
 
         root.title(APP_NAME)
         root.minsize(self.px(760), self.px(480))
@@ -423,6 +494,9 @@ class MarkdownReader:
         self.apply_theme()
         self.set_mode("read")
         root.protocol("WM_DELETE_WINDOW", self._close)
+        if IS_MAC:
+            root.createcommand("::tk::mac::Quit", self._close)  # Cmd+Q must ask about unsaved changes too
+            root.createcommand("::tk::mac::OpenDocument", self._open_from_finder)
 
     # ---- helpers ----------------------------------------------------------
 
@@ -510,6 +584,8 @@ class MarkdownReader:
             foreground=[("selected", t["accent"])],
         )
         self.explorer.tag_configure("dir", foreground=t["heading"])
+        self.pin_list.tag_configure("pin", foreground=t["heading"])
+        self.pin_list.tag_configure("current", foreground=t["accent"])
         self.style.configure(
             "Side.Vertical.TScrollbar",
             troughcolor=t["sidebar"],
@@ -714,10 +790,20 @@ class MarkdownReader:
             FlatButton(head, self, self.glyph(name), command, tooltip=tip, font=self.glyph_small, padx=6, pady=4).pack(side="right")
         self.explorer_label = P(tk.Label(self.files_panel, font=self.ui_small, anchor="w"), bg="sidebar", fg="muted")
         self.explorer_label.pack(fill="x", padx=self.px(18), pady=(self.px(2), self.px(8)))
-        tree_box = P(tk.Frame(self.files_panel), bg="sidebar")
-        tree_box.pack(fill="both", expand=True, padx=(self.px(8), 0), pady=(0, self.px(10)))
-        self.explorer = ttk.Treeview(tree_box, style="Explorer.Treeview", show="tree", selectmode="browse")
-        explorer_scroll = ttk.Scrollbar(tree_box, style="Side.Vertical.TScrollbar", command=self.explorer.yview)
+        # pinned folders, shown only when there are any
+        self.pin_box = P(tk.Frame(self.files_panel), bg="sidebar")
+        P(tk.Label(self.pin_box, text="ปักหมุด", font=self.ui_small, anchor="w"), bg="sidebar", fg="muted").pack(
+            fill="x", padx=self.px(16)
+        )
+        self.pin_list = ttk.Treeview(self.pin_box, style="Explorer.Treeview", show="tree", selectmode="browse", height=1)
+        self.pin_list.pack(fill="x", padx=(self.px(8), self.px(6)))
+        P(tk.Frame(self.pin_box, height=1), bg="border").pack(fill="x", padx=self.px(12), pady=self.px(6))
+        self.pin_list.bind("<ButtonRelease-1>", self._pin_on_click)
+        self.pin_list.bind("<Return>", self._pin_on_return)
+        self.tree_box = P(tk.Frame(self.files_panel), bg="sidebar")
+        self.tree_box.pack(fill="both", expand=True, padx=(self.px(8), 0), pady=(0, self.px(10)))
+        self.explorer = ttk.Treeview(self.tree_box, style="Explorer.Treeview", show="tree", selectmode="browse")
+        explorer_scroll = ttk.Scrollbar(self.tree_box, style="Side.Vertical.TScrollbar", command=self.explorer.yview)
         self.explorer.configure(yscrollcommand=explorer_scroll.set)
         explorer_scroll.pack(side="right", fill="y")
         self.explorer.pack(side="left", fill="both", expand=True)
@@ -725,6 +811,11 @@ class MarkdownReader:
         self.explorer.bind("<<TreeviewSelect>>", self._explorer_on_select)
         self.explorer.bind("<ButtonRelease-1>", self._explorer_on_click)
         self.explorer.bind("<Return>", self._explorer_on_return)
+        for tree in (self.explorer, self.pin_list):
+            tree.bind("<Button-3>", self._explorer_context_menu)
+            if IS_MAC:  # right button is 2 in Tk 8.6, 3 in Tk 9; Ctrl+click counts as a right click too
+                tree.bind("<Button-2>", self._explorer_context_menu)
+                tree.bind("<Control-Button-1>", self._explorer_context_menu)
         self._explorer_set_root(self._explorer_start_dir())
         (self.files_panel if self.sidebar_panel == "files" else self.toc_panel).pack(fill="both", expand=True)
 
@@ -802,12 +893,15 @@ class MarkdownReader:
         self.editor.bind("<ButtonRelease-1>", lambda _e: self._update_position(), add="+")
         self.editor.bind("<Return>", self._editor_return)
         self.editor.bind("<Tab>", self._editor_tab)
-        self.editor.bind("<Control-b>", lambda _e: self._wrap_selection("**"))
-        self.editor.bind("<Control-i>", lambda _e: self._wrap_selection("*"))
+        modifiers = ("Control", "Command") if IS_MAC else ("Control",)
+        for mod in modifiers:
+            self.editor.bind(f"<{mod}-b>", lambda _e: self._wrap_selection("**"))
+            self.editor.bind(f"<{mod}-i>", lambda _e: self._wrap_selection("*"))
         self.preview.bind("<Button-1>", lambda _e: self.preview.focus_set(), add="+")
         self.preview.bind("<Configure>", self._on_preview_configure)
         for text in (self.editor, self.preview):
-            text.bind("<Control-a>", lambda e: self._select_all(e.widget))
+            for mod in modifiers:
+                text.bind(f"<{mod}-a>", lambda e: self._select_all(e.widget))
             text.bind("<FocusIn>", lambda e: setattr(self, "_last_text", e.widget), add="+")
 
     def _bind_keys(self) -> None:
@@ -816,6 +910,8 @@ class MarkdownReader:
                 handler(event)
                 return "break"
 
+            if IS_MAC:  # Cmd is the usual modifier; Ctrl keeps working too
+                sequences += tuple(s.replace("Control", "Command") for s in sequences if "Control" in s)
             for widget in (self.root, self.editor, self.preview):
                 for seq in sequences:
                     widget.bind(seq, wrapped)
@@ -862,8 +958,6 @@ class MarkdownReader:
         self._color_outline()
         self._update_chrome()
         self._set_titlebar_dark(self.theme_name == "dark")
-        self._icon = make_icon(self.theme["accent"], self.theme["accent_text"])
-        self.root.iconphoto(True, self._icon)
 
     def toggle_theme(self) -> None:
         self.theme_name = "dark" if self.theme_name == "light" else "light"
@@ -933,7 +1027,7 @@ class MarkdownReader:
         self.renderer.update_widths()
 
     def _welcome_markdown(self) -> str:
-        lines = [
+        head = [
             "# ยินดีต้อนรับสู่ Markdown Reader",
             "",
             "อ่านและแก้ไขไฟล์ Markdown ได้อย่างสบายตา — กด **Ctrl+O** เพื่อเปิดไฟล์ "
@@ -941,11 +1035,13 @@ class MarkdownReader:
             "",
         ]
         recent = [p for p in self.recent if Path(p).is_file()][:8]
+        files: list[str] = []  # kept apart: paths must not go through shortcut_text
         if recent:
-            lines += ["## ไฟล์ล่าสุด", ""]
-            lines += [f"- [{Path(p).name}](<{p}>)  `{shorten_middle(str(Path(p).parent), 60)}`" for p in recent]
-            lines.append("")
-        lines += [
+            files += ["## ไฟล์ล่าสุด", ""]
+            files += [f"- [{Path(p).name}](<{p}>)  `{shorten_middle(str(Path(p).parent), 60)}`" for p in recent]
+            files += ["", ""]
+        register = "ดูวิธีตั้งค่าบน Mac" if IS_MAC else "คลิกที่นี่เพื่อลงทะเบียนกับ Windows"
+        lines = [
             "## คีย์ลัด",
             "",
             "| คีย์ลัด | การทำงาน |",
@@ -964,9 +1060,9 @@ class MarkdownReader:
             "",
             "> [!TIP]",
             "> ต้องการดับเบิลคลิกไฟล์ `.md` แล้วเปิดด้วยแอปนี้? "
-            "[คลิกที่นี่เพื่อลงทะเบียนกับ Windows](app:register)",
+            f"[{register}](app:register)",
         ]
-        return "\n".join(lines)
+        return shortcut_text("\n".join(head)) + "\n" + "\n".join(files) + shortcut_text("\n".join(lines))
 
     def _update_chrome(self) -> None:
         dirty = "●  " if self.dirty else ""
@@ -1086,6 +1182,7 @@ class MarkdownReader:
     def _explorer_set_root(self, folder: Path) -> None:
         self.explorer_root = folder
         self.explorer_label.configure(text=shorten_middle(str(folder), 42))
+        self._pins_update()
         self.explorer.delete(*self.explorer.get_children())
         self._explorer_paths.clear()
         self._explorer_items.clear()
@@ -1118,6 +1215,80 @@ class MarkdownReader:
             self._explorer_paths[iid] = Path(entry.path)
             self._explorer_items[os.path.normcase(entry.path)] = iid
 
+    # pinned folders (like Quick access in Windows Explorer)
+
+    def _is_pinned(self, folder: Path) -> bool:
+        return os.path.normcase(str(folder)) in map(os.path.normcase, self.pinned)
+
+    def _pins_update(self) -> None:
+        """Show the pinned folders above the tree, or hide the list when there are none."""
+        self.pin_list.delete(*self.pin_list.get_children())
+        self._pin_paths.clear()
+        if not self.pinned:
+            self.pin_box.pack_forget()
+            return
+        paths = [Path(p) for p in self.pinned]
+        names = [p.name or str(p) for p in paths]
+        for path, name in zip(paths, names):
+            label = f"{name}  ({path.parent.name or path.parent})" if names.count(name) > 1 else name
+            tags = ("current",) if path == self.explorer_root else ("pin",)
+            self._pin_paths[self.pin_list.insert("", "end", text="★  " + label, tags=tags)] = path
+        self.pin_list.configure(height=min(len(paths), MAX_PIN_ROWS))
+        self.pin_box.pack(fill="x", before=self.tree_box)
+
+    def _set_pinned(self, folder: Path, pinned: bool) -> None:
+        key = os.path.normcase(str(folder))
+        self.pinned = [p for p in self.pinned if os.path.normcase(p) != key]
+        if pinned:
+            self.pinned.append(str(folder))
+        self._pins_update()
+        self._save_settings()
+        self._flash(f"ปักหมุด {folder.name} แล้ว" if pinned else f"เลิกปักหมุด {folder.name} แล้ว")
+
+    def _explorer_go(self, folder: Path) -> None:
+        """Show this folder in the tree."""
+        if not folder.is_dir():
+            self._flash(f"ไม่พบโฟลเดอร์: {folder.name}", "danger")
+            return
+        self._explorer_set_root(folder)
+        self._explorer_reveal()
+        self._save_settings()
+
+    def _pin_on_click(self, event: tk.Event) -> None:
+        if IS_MAC and event.state & 0x0004:  # end of a Ctrl+click, which opened the menu
+            return
+        path = self._pin_paths.get(self.pin_list.identify_row(event.y))
+        if path:
+            self._explorer_go(path)
+
+    def _pin_on_return(self, _event: tk.Event) -> None:
+        path = self._pin_paths.get(self.pin_list.focus())
+        if path:
+            self._explorer_go(path)
+
+    def _explorer_context_menu(self, event: tk.Event) -> str:
+        tree = event.widget
+        iid = tree.identify_row(event.y)
+        if tree is self.pin_list:
+            path = self._pin_paths.get(iid)
+        else:
+            path = self._explorer_paths.get(iid) if "dir" in tree.item(iid, "tags") else None
+        if path is None:
+            return "break"
+        tree.selection_set(iid)
+        pinned = self._is_pinned(path)
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="ไปที่โฟลเดอร์นี้", command=lambda: self._explorer_go(path))
+        menu.add_command(
+            label="เลิกปักหมุด" if pinned else "ปักหมุดไว้ด้านบน",
+            command=lambda: self._set_pinned(path, not pinned),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
     def _explorer_expand(self, iid: str) -> None:
         children = self.explorer.get_children(iid)
         if len(children) == 1 and "placeholder" in self.explorer.item(children[0], "tags"):
@@ -1132,6 +1303,8 @@ class MarkdownReader:
 
     def _explorer_on_click(self, event: tk.Event) -> None:
         # a click anywhere on a folder row (not just its arrow) opens / closes it
+        if IS_MAC and event.state & 0x0004:  # end of a Ctrl+click, which opened the menu
+            return
         iid = self.explorer.identify_row(event.y)
         if not iid or "dir" not in self.explorer.item(iid, "tags"):
             return
@@ -1162,8 +1335,12 @@ class MarkdownReader:
         if not self.load_file(path):
             self._explorer_reveal()  # cancelled or failed: point back at the open file
 
-    def _explorer_reveal(self) -> None:
-        """Select the open file in the tree, expanding folders down to it."""
+    def _explorer_reveal(self, follow: bool = False) -> None:
+        """Select the open file in the tree, expanding folders down to it.
+
+        If the file is outside the shown folder, ``follow`` switches to the file's folder;
+        otherwise the tree stays where the user put it.
+        """
         self._explorer_syncing = True
         try:
             if self.explorer.selection():
@@ -1173,6 +1350,8 @@ class MarkdownReader:
             try:
                 rel = self.file_path.relative_to(self.explorer_root)
             except ValueError:
+                if not follow:
+                    return
                 self._explorer_set_root(self.file_path.parent)
                 rel = Path(self.file_path.name)
             folder, parent = self.explorer_root, ""
@@ -1377,9 +1556,14 @@ class MarkdownReader:
             self.render_preview()
             self.preview.yview_moveto(0)
         self._update_chrome()
-        self._explorer_reveal()
+        self._explorer_reveal(follow=True)
         self._flash(f"เปิด {path.name} แล้ว")
         return True
+
+    def _open_from_finder(self, *paths: str) -> None:
+        """macOS passes files opened from Finder as an event instead of argv."""
+        if paths:
+            self.root.after_idle(lambda: self.load_file(Path(paths[0])))
 
     def reload(self, force: bool = False) -> None:
         if not self.file_path:
@@ -1530,21 +1714,21 @@ class MarkdownReader:
             webbrowser.open(url)
             return
         target, _, fragment = url.partition("#")
-        path = Path(unquote(target.removeprefix("file:///")))
+        path = link_path(target)
         if not path.is_absolute() and self.file_path:
             path = self.file_path.parent / path
         if path.suffix.lower() in OPENABLE and path.is_file():
             if self.load_file(path) and fragment:
                 self._open_link("#" + fragment)
         elif path.exists():
-            os.startfile(path)  # type: ignore[attr-defined]
+            open_external(path)
         else:
             self._flash(f"ไม่พบไฟล์: {path.name}", "danger")
 
     def _show_more_menu(self) -> None:
         menu = tk.Menu(self.root, tearoff=False)
         has_file = "normal" if self.file_path else "disabled"
-        menu.add_command(label="บันทึกเป็น…", accelerator="Ctrl+Shift+S", command=self.save_as,
+        menu.add_command(label="บันทึกเป็น…", accelerator=shortcut_text("Ctrl+Shift+S"), command=self.save_as,
                          state="normal" if self.has_doc else "disabled")
         menu.add_command(label="โหลดไฟล์ใหม่", accelerator="F5", command=self.reload, state=has_file)
         recent_menu = tk.Menu(menu, tearoff=False)
@@ -1573,7 +1757,11 @@ class MarkdownReader:
             self.render_preview()
 
     def _reveal_file(self) -> None:
-        if self.file_path:
+        if not self.file_path:
+            return
+        if IS_MAC:
+            subprocess.Popen(["open", "-R", str(self.file_path)])
+        else:
             subprocess.Popen(["explorer", f"/select,{self.file_path}"])
 
     def _copy_path(self) -> None:
@@ -1583,6 +1771,9 @@ class MarkdownReader:
             self._flash("คัดลอกตำแหน่งไฟล์แล้ว")
 
     def _register_association(self) -> None:
+        if IS_MAC:  # the .app declares its file types itself; only the user can pick the default
+            messagebox.showinfo(APP_NAME, association_help(), parent=self.root)
+            return
         try:
             win_assoc.register_association(Path(__file__))
         except OSError as error:
@@ -1591,9 +1782,7 @@ class MarkdownReader:
         messagebox.showinfo(
             APP_NAME,
             "ลงทะเบียนกับไฟล์ .md แล้ว\n\n"
-            "ขั้นตอนสุดท้าย (ทำครั้งเดียว):\n"
-            "คลิกขวาที่ไฟล์ .md > Open with > Choose another app\n"
-            "> เลือก Markdown Reader แล้วกด Always",
+            "ขั้นตอนสุดท้าย (ทำครั้งเดียว):\n" + association_help(),
             parent=self.root,
         )
 
@@ -1711,6 +1900,7 @@ class MarkdownReader:
             explorer_root=str(self.explorer_root) if self.explorer_root else None,
             sidebar_width=round(self.sidebar_width),
             recent=self.recent,
+            pinned_folders=self.pinned,
         )
         try:
             maximized = self.root.state() == "zoomed"
@@ -1751,13 +1941,12 @@ def main() -> None:
     args = sys.argv[1:]
     _prepare_windows_process()
     if args and args[0] in ("--register", "--unregister"):
+        if IS_MAC:
+            print(association_help())
+            return
         if args[0] == "--register":
             win_assoc.register_association(Path(__file__))
-            message = (
-                "ลงทะเบียน Markdown Reader สำหรับไฟล์ .md แล้ว\n\n"
-                "คลิกขวาที่ไฟล์ .md > Open with > Choose another app\n"
-                "> เลือก Markdown Reader แล้วกด Always"
-            )
+            message = "ลงทะเบียน Markdown Reader สำหรับไฟล์ .md แล้ว\n\n" + association_help()
         else:
             win_assoc.unregister_association()
             message = "ยกเลิกการลงทะเบียนไฟล์ .md แล้ว"

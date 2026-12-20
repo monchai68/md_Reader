@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import unquote
 
+# Tk 9 wraps a line after a no-break or thin space that ends a run of one font;
+# a word joiner (zero width) after the space prevents it. Tk 8.6 does not need it.
+_JOIN = "\u2060" if tk.TkVersion >= 9 else ""
+MARKER_GAP = "\u00a0\u00a0" + _JOIN  # between a list marker and its text
+CODE_PAD = "\u2009" + _JOIN  # around inline code
+
 BODY_SIZE = 12
 CODE_SIZE = 10.5
 EDIT_SIZE = BODY_SIZE  # editor uses the body font (Sarabun) at the same size as reading
@@ -633,7 +639,7 @@ class MarkdownRenderer:
             # The marker is right-aligned against the text with non-breaking
             # spaces (no tab), so Tk never wraps between marker and text.
             left = ctx.indent + self.s(6) + level * self.s(24)
-            lead = bullet + "  "
+            lead = bullet + MARKER_GAP
             font = self.fonts.get(bullet_style.size, bullet_style.bold, bullet_style.italic, bullet_style.mono)
             first = max(ctx.indent, left + hang - font.measure(lead))
             start = self._start()
@@ -678,7 +684,7 @@ class MarkdownRenderer:
         total, pos = 0, 0
         for m in re.finditer(r"(`+)(.+?)\1", cell):
             total += text_font.measure(plain_text(cell[pos : m.start()]))
-            total += code_font.measure(" " + m.group(2) + " ")
+            total += code_font.measure(CODE_PAD + m.group(2) + CODE_PAD)
             pos = m.end()
         return total + text_font.measure(plain_text(cell[pos:]))
 
@@ -696,7 +702,7 @@ class MarkdownRenderer:
                 if len(body) > 2 and body[0] == " " and body[-1] == " ":
                     body = body[1:-1]
                 code = replace(st, mono=True, size=round(st.size * 0.9, 1), fg="code_text", bg="code_bg")
-                self._emit(" " + body + " ", code, extra)
+                self._emit(CODE_PAD + body + CODE_PAD, code, extra)
             elif g("img_src") is not None:
                 self._image(g("img_src").strip("<>"), g("img_alt"), st, extra)
             elif g("link_url") is not None:
